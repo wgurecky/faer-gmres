@@ -47,7 +47,8 @@ pub struct GmresError<T>
     where
     T: Float + RealField
 {
-    /// Absolute residual norm reached, `||M^{-1}(b - A x)||`
+    /// Absolute residual norm reached: `||M_L^{-1}(b - A x)||` when a left
+    /// preconditioner is supplied, or `||b - A x||` otherwise.
     error: T,
     rtol: T,
     atol: T,
@@ -315,7 +316,7 @@ fn sub_scaled_dot<T>(v: &mut [T], q: &[T], q_next: &[T], r: T) -> T
     acc.iter().fold(tail, |s, a| s + *a)
 }
 
-/// Arnoldi decomposition for sparse matrices
+/// Arnoldi decomposition for linear operators.
 ///
 /// The new krylov vector is orthogonalized against the basis with a single
 /// pass of modified Gram-Schmidt, without reorthogonalization. In single
@@ -327,19 +328,23 @@ fn sub_scaled_dot<T>(v: &mut [T], q: &[T], q_next: &[T], r: T) -> T
 /// vector is left unnormalized.
 ///
 /// # Arguments
-/// * `a`- The sparse matrix used to build the krylov subspace by forming [qk0, A*qk1, A^2*qk2, ...]
-/// * `H`- Hessenberg matrix
-/// * `q`- Vector of all prior krylov column vecs
-/// * `k`- Current iteration
-/// * `m`- An optional preconditioner that is applied to the original system such that
-///        the new krylov subspace built is [M^{-1}k, M^{-1}Ak, M^{-1}A^2k, ...].
-///        If None, no preconditioner is applied.
+/// * `a` - Linear operator of the system
+/// * `H` - Hessenberg matrix
+/// * `q` - Matrix of prior krylov basis columns (`0..=k`), with column `k + 1`
+///         written in place
+/// * `k` - Current iteration
+/// * `m_left` - Optional left preconditioner `M_L^{-1}`
+/// * `m_right` - Optional right preconditioner `M_R^{-1}`; builds the Krylov
+///               subspace of `M_L^{-1} A M_R^{-1}`
+/// * `z_tmp` - Scratch column vector of length `n`, required when `m_right` is `Some`
 fn arnoldi<'a, T, Lop: LinOp<T>>(
     a: &Lop,
     mut H: MatMut<T>,
     q: MatMut<T>,
     k: usize,
-    m: Option<&dyn Precond<T>>,
+    m_left: Option<&dyn Precond<T>>,
+    m_right: Option<&dyn Precond<T>>,
+    z_tmp: Option<MatMut<T>>,
     par: Par,
     stack: &mut MemStack
     ) -> bool
@@ -351,11 +356,18 @@ fn arnoldi<'a, T, Lop: LinOp<T>>(
     let (prev, mut next) = q.split_at_col_mut(k+1);
     let mut qv = next.rb_mut().col_mut(0);
 
-    a.apply(qv.rb_mut().as_mat_mut(), prev.rb().col(k).as_mat(), par, stack);
+    // Apply right preconditioner if supplied, then system operator A
+    if let Some(mr) = m_right {
+        let mut z = z_tmp.expect("right preconditioning requires scratch buffer");
+        mr.apply(z.rb_mut(), prev.rb().col(k).as_mat(), par, stack);
+        a.apply(qv.rb_mut().as_mat_mut(), z.rb(), par, stack);
+    } else {
+        a.apply(qv.rb_mut().as_mat_mut(), prev.rb().col(k).as_mat(), par, stack);
+    }
 
     // Apply left preconditioner in place if supplied
-    if let Some(m) = m {
-        m.apply_in_place(qv.rb_mut().as_mat_mut(), par, stack);
+    if let Some(ml) = m_left {
+        ml.apply_in_place(qv.rb_mut().as_mat_mut(), par, stack);
     }
 
     // Modified Gram-Schmidt. The update with q_i is fused with the projection
@@ -374,22 +386,22 @@ fn arnoldi<'a, T, Lop: LinOp<T>>(
     }
 
     // Breakdown is judged relative to the size of the vector before it was
-    // orthogonalized, ||M^-1 A q_k||, so that it does not depend on the scale
-    // of the operator. For an orthonormal basis this is
+    // orthogonalized, ||M_L^-1 A M_R^-1 q_k||, so that it does not depend on
+    // the scale of the operator. For an orthonormal basis this is
     // sqrt(sum_i h_i^2 + ||v||^2), so it is recovered from the projection
     // coefficients without another pass over the vector. hypot avoids
     // overflow/underflow for very large/small operators.
     let norm_v = qv.rb().norm_l2();
     let w_norm = (0..=k).fold(norm_v, |w, i| w.hypot(h[i]));
     let breakdown_tol = <T as Float>::epsilon() * T::from(10.0).unwrap();
-    // `<=` so that A q_k == 0 (w_norm == 0) is also flagged
+    // `<=` so that a zero operator action (w_norm == 0) is also flagged
     let breakdown_flag: bool = norm_v <= breakdown_tol * w_norm;
 
     h[k+1] = norm_v;
 
     if !breakdown_flag {
         let inv_norm = one::<T>()/norm_v;
-        zip!(qv.rb_mut()).for_each(|unzip!(mut y)| *y = *y * inv_norm);
+        zip!(qv.rb_mut()).for_each(|unzip!(y)| *y = *y * inv_norm);
     }
     breakdown_flag
 }
@@ -408,29 +420,36 @@ fn check_tolerances<T>(rtol: T, atol: T)
 /// Generalized minimal residual method
 ///
 /// Solves `A x = b`. `x` holds the initial guess on entry and the solution on
-/// exit. An optional left preconditioner `M` turns the system into
-/// `M^{-1} A x = M^{-1} b`.
+/// exit. Optional left (`m_left`, representing `M_L^{-1}`) and right (`m_right`,
+/// representing `M_R^{-1}`) preconditioners may be supplied individually or
+/// together (split preconditioning), turning the system into
+///
+/// `M_L^{-1} A M_R^{-1} u = M_L^{-1} (b - A x_0)`, with `x = x_0 + M_R^{-1} u`
+///
+/// (where `M_L = I` if `m_left` is `None` and `M_R = I` if `m_right` is `None`).
 ///
 /// Iteration stops once the residual norm satisfies
 ///
-/// `||M^{-1}(b - A x)|| <= max(atol, rtol * ||M^{-1} b||)`
+/// `||M_L^{-1}(b - A x)|| <= max(atol, rtol * ||M_L^{-1} b||)`
 ///
 /// i.e. `rtol` is a tolerance relative to the size of the right hand side and
 /// `atol` is an absolute floor. Pass `atol = 0` for a purely relative test, or
 /// `rtol = 0` for a purely absolute one. Both must be non-negative (a panic
-/// otherwise). The norms are those of the preconditioned residual, the
-/// quantity GMRES minimizes and tracks, so with a preconditioner `atol` is in
-/// units of `M^{-1}(b - A x)`, not of the true residual `b - A x`. Without a
-/// preconditioner the two are the same.
+/// otherwise). The norms are those of the left-preconditioned residual, the
+/// quantity GMRES minimizes and tracks, so when `m_left` is `Some`, `atol` is
+/// in units of `M_L^{-1}(b - A x)`. When `m_left` is `None` (including pure
+/// right preconditioning), GMRES minimizes and tracks the true residual
+/// `b - A x`, and both `rtol` and `atol` are in units of `b - A x`.
 ///
 /// On success returns the achieved absolute residual norm
-/// `||M^{-1}(b - A x)||` and the iteration count. Divide by `||M^{-1} b||` for
-/// the relative residual.
+/// `||M_L^{-1}(b - A x)||` (or `||b - A x||` when `m_left` is `None`) and the
+/// iteration count. Divide by `||M_L^{-1} b||` (or `||b||`) for the relative
+/// residual.
 ///
 /// Returns an error if the residual norm is above the tolerance after
 /// `max_iter` iterations, or if the Krylov subspace was exhausted (breakdown)
-/// before reaching it, which for a singular system means no further progress
-/// is possible.
+/// before reaching it, which for a singular operator or preconditioner means
+/// no further progress is possible.
 pub fn gmres<'a, T, Lop: LinOp<T>>(
     a: Lop,
     b: MatRef<T>,
@@ -438,7 +457,8 @@ pub fn gmres<'a, T, Lop: LinOp<T>>(
     max_iter: usize,
     rtol: T,
     atol: T,
-    m: Option<&dyn Precond<T>>,
+    m_left: Option<&dyn Precond<T>>,
+    m_right: Option<&dyn Precond<T>>,
     par: Par
 ) -> Result<(T, usize), GmresError<T>>
     where
@@ -446,22 +466,24 @@ pub fn gmres<'a, T, Lop: LinOp<T>>(
 {
     check_tolerances(rtol, atol);
     let n = b.nrows();
-    let m_scratch = m.map_or(StackReq::empty(), |m| m.apply_in_place_scratch(1, par));
-    let stackreq = a.apply_scratch(1, par).or(m_scratch);
+    let ml_scratch = m_left.map_or(StackReq::empty(), |m| m.apply_in_place_scratch(1, par));
+    let mr_scratch = m_right.map_or(StackReq::empty(), |m| m.apply_scratch(1, par));
+    let stackreq = a.apply_scratch(1, par).or(ml_scratch).or(mr_scratch);
     let mut buff = MemBuffer::new(stackreq);
     let stack = MemStack::new(&mut buff);
 
     let mut hs = Mat::zeros(max_iter+1, max_iter);
     let mut qs = Mat::zeros(n, max_iter+1);
+    let mut z_tmp = m_right.map(|_| Mat::zeros(n, 1));
     let breakdown_tol = <T as Float>::epsilon() * T::from(10.0).unwrap();
 
-    // The residual tracked by GMRES is the preconditioned one, M^{-1}(b - A x),
-    // so the relative tolerance is taken against ||M^{-1} b|| (which is just
-    // ||b|| when there is no preconditioner).
-    let b_norm = match m {
-        Some(m) => {
+    // The residual tracked by GMRES is M_L^{-1}(b - A x), so the relative
+    // tolerance is taken against ||M_L^{-1} b|| (which is just ||b|| when
+    // m_left is None, including pure right preconditioning).
+    let b_norm = match m_left {
+        Some(ml) => {
             let mut pb = b.to_owned();
-            m.apply_in_place(pb.as_mut(), par, stack);
+            ml.apply_in_place(pb.as_mut(), par, stack);
             pb.norm_l2()
         }
         None => b.norm_l2(),
@@ -469,22 +491,22 @@ pub fn gmres<'a, T, Lop: LinOp<T>>(
     // converged once the residual norm is at or below this
     let target = Float::max(atol, rtol * b_norm);
 
-    // compute the (preconditioned) initial residual directly in the first
+    // compute the (left-preconditioned) initial residual directly in the first
     // column of the krylov basis and normalize it in place
     let r_norm = {
         let mut r = qs.col_mut(0).as_mat_mut();
         a.apply(r.rb_mut(), x.as_ref(), par, stack);
-        zip!(r.rb_mut(), b).for_each(|unzip!(mut r, b)| *r = *b - *r);
+        zip!(r.rb_mut(), b).for_each(|unzip!(r, b)| *r = *b - *r);
 
         // apply left preconditioner in place if supplied
-        if let Some(m) = m {
-            m.apply_in_place(r.rb_mut(), par, stack);
+        if let Some(ml) = m_left {
+            ml.apply_in_place(r.rb_mut(), par, stack);
         }
 
         let r_norm = r.rb().norm_l2();
         if r_norm != zero::<T>() {
             let inv_r_norm = one::<T>() / r_norm;
-            zip!(r.rb_mut()).for_each(|unzip!(mut r)| *r = *r * inv_r_norm);
+            zip!(r.rb_mut()).for_each(|unzip!(r)| *r = *r * inv_r_norm);
         }
         r_norm
     };
@@ -507,7 +529,17 @@ pub fn gmres<'a, T, Lop: LinOp<T>>(
     let mut k_iters = 0;
     let mut broke_down = false;
     for k in 0..max_iter {
-        let brkdwn = arnoldi(&a, hs.as_mut(), qs.as_mut(), k, m, par, stack);
+        let brkdwn = arnoldi(
+            &a,
+            hs.as_mut(),
+            qs.as_mut(),
+            k,
+            m_left,
+            m_right,
+            z_tmp.as_mut().map(|z| z.as_mut()),
+            par,
+            stack,
+        );
 
         // scale of the new Hessenberg column, taken before the rotations are applied
         let col_norm = hs.col(k).subrows(0, k + 2).norm_l2();
@@ -540,12 +572,20 @@ pub fn gmres<'a, T, Lop: LinOp<T>>(
     // compute solution: H is upper triangular after the givens rotations
     if k_iters > 0 {
         let H = hs.get(0..k_iters, 0..k_iters);
-        let V = qs.get(0..n, 0..k_iters);
-
         let mut y = beta.get(0..k_iters, 0..1).to_owned();
         solve_upper_triangular_in_place(H, y.as_mut(), Par::Seq);
 
-        matmul(x.rb_mut(), Accum::Add, V, y.as_ref(), one::<T>(), Par::Seq);
+        if let Some(mr) = m_right {
+            let (v, mut rest) = qs.as_mut().split_at_col_mut(k_iters);
+            let mut vy = rest.rb_mut().col_mut(0).as_mat_mut();
+            matmul(vy.rb_mut(), Accum::Replace, v.rb(), y.as_ref(), one::<T>(), Par::Seq);
+            let z = z_tmp.as_mut().unwrap();
+            mr.apply(z.as_mut(), vy.rb(), par, stack);
+            zip!(x.rb_mut(), z.as_ref()).for_each(|unzip!(xi, zi)| *xi = *xi + *zi);
+        } else {
+            let v = qs.get(0..n, 0..k_iters);
+            matmul(x.rb_mut(), Accum::Add, v, y.as_ref(), one::<T>(), Par::Seq);
+        }
     }
     if error <= target {
         Ok((error, k_iters))
@@ -570,9 +610,11 @@ pub fn gmres<'a, T, Lop: LinOp<T>>(
 /// from the current iterate for at most `max_iter_outer` cycles. `x` holds the
 /// initial guess on entry and the solution on exit.
 ///
-/// `rtol` and `atol` have the same meaning as in [`gmres`]: a cycle converges
-/// once `||M^{-1}(b - A x)|| <= max(atol, rtol * ||M^{-1} b||)`. Both must be
-/// non-negative (a panic otherwise).
+/// `rtol`, `atol`, `m_left` and `m_right` have the same meaning as in [`gmres`]:
+/// a cycle converges once
+/// `||M_L^{-1}(b - A x)|| <= max(atol, rtol * ||M_L^{-1} b||)` (or
+/// `||b - A x|| <= max(atol, rtol * ||b||)` when `m_left` is `None`). Both
+/// tolerances must be non-negative (a panic otherwise).
 ///
 /// On success returns the achieved absolute residual norm and the total
 /// iteration count over all cycles.
@@ -584,7 +626,8 @@ pub fn restarted_gmres<'a, T, Lop: LinOp<T>>(
     max_iter_outer: usize,
     rtol: T,
     atol: T,
-    m: Option<&dyn Precond<T>>,
+    m_left: Option<&dyn Precond<T>>,
+    m_right: Option<&dyn Precond<T>>,
     par: Par
 ) -> Result<(T, usize), GmresError<T>>
     where
@@ -597,7 +640,7 @@ pub fn restarted_gmres<'a, T, Lop: LinOp<T>>(
     for _ko in 0..max_iter_outer {
         let res = gmres(
             &a, b.as_ref(), x.rb_mut(),
-            max_iter_inner, rtol, atol, m, par);
+            max_iter_inner, rtol, atol, m_left, m_right, par);
         match res {
             // done
             Ok((res_norm, iters)) => {
@@ -664,7 +707,7 @@ mod test_faer_gmres {
             ];
 
         let par = faer::get_global_parallelism();
-        let (err, iters) = gmres(&a_test, b.as_ref(), x0.as_mut(), 10, 1e-8, 0.0, None, par).unwrap();
+        let (err, iters) = gmres(&a_test, b.as_ref(), x0.as_mut(), 10, 1e-8, 0.0, None, None, par).unwrap();
         println!("Result x: {:?}", x0.as_ref());
         println!("Error x: {:?}", err);
         println!("Iters : {:?}", iters);
@@ -706,7 +749,7 @@ mod test_faer_gmres {
         let jacobi_pre = JacobiPrecond::new(a_test.as_ref());
 
         let (err, iters) = gmres(a_test.as_ref(), b.as_ref(), x0.as_mut(), 10, 1e-8, 0.0,
-            Some(&jacobi_pre), Par::Seq).unwrap();
+            Some(&jacobi_pre), None, Par::Seq).unwrap();
         println!("Result x: {:?}", x0.as_ref());
         println!("Error x: {:?}", err);
         println!("Iters : {:?}", iters);
@@ -757,7 +800,7 @@ mod test_faer_gmres {
             [0.0],
             ];
 
-        let (err, iters) = gmres(a_test.as_ref(), b.as_ref(), x0.as_mut(), 100, 1e-6, 0.0, None, Par::Seq).unwrap();
+        let (err, iters) = gmres(a_test.as_ref(), b.as_ref(), x0.as_mut(), 100, 1e-6, 0.0, None, None, Par::Seq).unwrap();
         println!("Result x: {:?}", x0.as_ref());
         println!("Error x: {:?}", err);
         println!("Iters : {:?}", iters);
@@ -810,7 +853,7 @@ mod test_faer_gmres {
             [0.0],
             ];
 
-        let (err, iters) = gmres(a_test.as_ref(), b.as_ref(), x0.as_mut(), 100, 1e-6, 0.0, None, Par::Seq).unwrap();
+        let (err, iters) = gmres(a_test.as_ref(), b.as_ref(), x0.as_mut(), 100, 1e-6, 0.0, None, None, Par::Seq).unwrap();
         println!("Result x: {:?}", x0.as_ref());
         println!("Error x: {:?}", err);
         println!("Iters : {:?}", iters);
@@ -866,7 +909,7 @@ mod test_faer_gmres {
 
         let (err, iters) = restarted_gmres(
             a_test.as_ref(), b.as_ref(), x0.as_mut(), 3, 30,
-            1e-6, 0.0, None, Par::Seq).unwrap();
+            1e-6, 0.0, None, None, Par::Seq).unwrap();
         println!("Result x: {:?}", x0);
         println!("Error x: {:?}", err);
         println!("Iters : {:?}", iters);
@@ -891,7 +934,7 @@ mod test_faer_gmres {
         let jacobi_pre = JacobiPrecond::new(a_test.as_ref());
         let (err_precon, iters_precon) = restarted_gmres(
             a_test.as_ref(), b.as_ref(), x0.as_mut(), 3, 30,
-            1e-6, 0.0, Some(&jacobi_pre), Par::Seq).unwrap();
+            1e-6, 0.0, Some(&jacobi_pre), None, Par::Seq).unwrap();
         assert!(iters_precon < iters);
         assert!(err_precon < 1e-4);
         assert_approx_eq!(x0[(0, 0)], 0.037919, 1e-4);
@@ -1042,7 +1085,7 @@ mod test_faer_gmres {
             let jacobi = JacobiPrecond::new(a.as_ref());
             let m: Option<&dyn Precond<f64>> = if precond { Some(&jacobi) } else { None };
             let (err, iters) = gmres(
-                a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, m, Par::Seq).unwrap();
+                a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, m, None, Par::Seq).unwrap();
             assert!(err <= 1e-10 * b.norm_l2());
             assert!(iters <= n);
 
@@ -1081,7 +1124,7 @@ mod test_faer_gmres {
 
         let mut flags = vec![];
         for k in 0..n {
-            flags.push(arnoldi(&a, h.as_mut(), q.as_mut(), k, None, par, stack));
+            flags.push(arnoldi(&a, h.as_mut(), q.as_mut(), k, None, None, None, par, stack));
         }
         flags
     }
@@ -1127,7 +1170,7 @@ mod test_faer_gmres {
 
             let mut x = Mat::<f64>::zeros(n, 1);
             let (err, iters) = gmres(
-                a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, None, Par::Seq)
+                a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, None, None, Par::Seq)
                 .unwrap_or_else(|e| panic!("scale {:e}: {}", scale, e));
             assert!(err <= 1e-10 * b.norm_l2());
             assert!(iters <= n);
@@ -1154,7 +1197,7 @@ mod test_faer_gmres {
         let b = faer::mat![[1.0], [1.0], [1.0]];
         let mut x = Mat::<f64>::zeros(3, 1);
 
-        let err = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-10, 0.0, None, Par::Seq)
+        let err = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-10, 0.0, None, None, Par::Seq)
             .unwrap_err();
         assert!(err.error.is_finite());
         assert!(err.error > 1e-10);
@@ -1178,9 +1221,10 @@ mod test_faer_gmres {
         let b = faer::mat![[1.0], [2.0], [3.0]];
         let jacobi = JacobiPrecond::new(a.as_ref());
 
-        for m in [None, Some(&jacobi as &dyn Precond<f64>)] {
+        let pre: Option<&dyn Precond<f64>> = Some(&jacobi);
+        for (ml, mr) in [(None, None), (pre, None), (None, pre), (pre, pre)] {
             let mut x = faer::mat![[1.0], [1.0], [1.0]];
-            let (err, iters) = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-10, 0.0, m, Par::Seq)
+            let (err, iters) = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-10, 0.0, ml, mr, Par::Seq)
                 .unwrap();
             assert_eq!(err, 0.0);
             assert_eq!(iters, 0);
@@ -1191,7 +1235,7 @@ mod test_faer_gmres {
             // zero rhs and zero guess
             let mut x = Mat::<f64>::zeros(3, 1);
             let b0 = Mat::<f64>::zeros(3, 1);
-            let (err, iters) = gmres(a.as_ref(), b0.as_ref(), x.as_mut(), 10, 1e-10, 0.0, m, Par::Seq)
+            let (err, iters) = gmres(a.as_ref(), b0.as_ref(), x.as_mut(), 10, 1e-10, 0.0, ml, mr, Par::Seq)
                 .unwrap();
             assert_eq!((err, iters), (0.0, 0));
         }
@@ -1235,7 +1279,7 @@ mod test_faer_gmres {
         // too few iterations to converge: error is the Givens estimate at the last step
         let mut x = Mat::<f64>::zeros(n, 1);
         let err = gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), 4, 1e-12, 0.0, Some(&jacobi), Par::Seq)
+            a.as_ref(), b.as_ref(), x.as_mut(), 4, 1e-12, 0.0, Some(&jacobi), None, Par::Seq)
             .unwrap_err();
         let expect = precond_res(&x);
         assert!(expect > 1e-6 * pb_norm);
@@ -1246,7 +1290,7 @@ mod test_faer_gmres {
         // ||M^-1 b||, not ||b||) and so does the true value
         let mut x = Mat::<f64>::zeros(n, 1);
         let (err, _) = gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, Some(&jacobi), Par::Seq).unwrap();
+            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, Some(&jacobi), None, Par::Seq).unwrap();
         assert!(err <= 1e-10 * pb_norm);
         assert!(precond_res(&x) < 1e-8 * pb_norm);
 
@@ -1254,7 +1298,7 @@ mod test_faer_gmres {
         let atol = 1e-9;
         let mut x = Mat::<f64>::zeros(n, 1);
         let (err, _) = gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), n, 0.0, atol, Some(&jacobi), Par::Seq).unwrap();
+            a.as_ref(), b.as_ref(), x.as_mut(), n, 0.0, atol, Some(&jacobi), None, Par::Seq).unwrap();
         assert!(err <= atol);
         assert!(precond_res(&x) <= 2.0 * atol, "residual {:e}", precond_res(&x));
     }
@@ -1291,7 +1335,7 @@ mod test_faer_gmres {
         let solve = |atol: f64| {
             let mut x = Mat::<f64>::zeros(n, 1);
             let (err, iters) = gmres(
-                a.as_ref(), b.as_ref(), x.as_mut(), n, 0.0, atol, None, Par::Seq).unwrap();
+                a.as_ref(), b.as_ref(), x.as_mut(), n, 0.0, atol, None, None, Par::Seq).unwrap();
             assert!(err <= atol);
             // no preconditioner: the tracked residual is the true residual
             let res = true_residual_norm(&triplets, &b, &x);
@@ -1314,7 +1358,7 @@ mod test_faer_gmres {
         let solve = |rtol: f64, atol: f64| {
             let mut x = Mat::<f64>::zeros(n, 1);
             let (err, iters) = gmres(
-                a.as_ref(), b.as_ref(), x.as_mut(), n, rtol, atol, None, Par::Seq).unwrap();
+                a.as_ref(), b.as_ref(), x.as_mut(), n, rtol, atol, None, None, Par::Seq).unwrap();
             assert!(err <= f64::max(atol, rtol * b_norm));
             iters
         };
@@ -1340,14 +1384,14 @@ mod test_faer_gmres {
 
         let mut x = Mat::<f64>::zeros(n, 1);
         let (err, iters) = gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-6, 1e-6, None, Par::Seq).unwrap();
+            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-6, 1e-6, None, None, Par::Seq).unwrap();
         assert_eq!(iters, 0);
         assert_approx_eq!(err, b.norm_l2(), 1e-15);
         assert_eq!(x.norm_l2(), 0.0);
 
         let mut x = Mat::<f64>::zeros(n, 1);
         let (_, iters) = gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-6, 0.0, None, Par::Seq).unwrap();
+            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-6, 0.0, None, None, Par::Seq).unwrap();
         assert!(iters > 0);
     }
 
@@ -1365,7 +1409,7 @@ mod test_faer_gmres {
         let mut x = faer::mat![[1.0], [1.0], [1.0]];
 
         let (err, iters) = gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-8, 1e-8, None, Par::Seq).unwrap();
+            a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-8, 1e-8, None, None, Par::Seq).unwrap();
         assert!(err <= 1e-8);
         assert!(iters > 0);
         assert!(x.norm_l2() < 1e-7, "x = {:?}", x);
@@ -1393,7 +1437,7 @@ mod test_faer_gmres {
         for (rtol, atol) in [(0.0, 1e-8), (1e-8, 1e-8)] {
             let mut x = Mat::<f64>::zeros(5, 1);
             let (err, iters) = restarted_gmres(
-                a.as_ref(), b.as_ref(), x.as_mut(), 3, 100, rtol, atol, None, Par::Seq).unwrap();
+                a.as_ref(), b.as_ref(), x.as_mut(), 3, 100, rtol, atol, None, None, Par::Seq).unwrap();
             assert!(err <= 1e-8);
             assert!(iters > 0);
             assert!(true_residual_norm(&triplets, &b, &x) <= 1.01e-8);
@@ -1417,7 +1461,7 @@ mod test_faer_gmres {
 
         // a single iteration cannot reach this
         let mut x = Mat::<f64>::zeros(3, 1);
-        let err = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 1, 1e-10, 1e-12, None, Par::Seq)
+        let err = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 1, 1e-10, 1e-12, None, None, Par::Seq)
             .unwrap_err();
         assert_eq!((err.rtol, err.atol), (1e-10, 1e-12));
         assert!(err.error > 1e-10 * b.norm_l2());
@@ -1425,7 +1469,7 @@ mod test_faer_gmres {
 
         let mut x = Mat::<f64>::zeros(3, 1);
         let err = restarted_gmres(
-            a.as_ref(), b.as_ref(), x.as_mut(), 1, 1, 1e-10, 1e-12, None, Par::Seq)
+            a.as_ref(), b.as_ref(), x.as_mut(), 1, 1, 1e-10, 1e-12, None, None, Par::Seq)
             .unwrap_err();
         assert_eq!((err.rtol, err.atol), (1e-10, 1e-12));
         assert!(err.msg.contains("rtol") && err.msg.contains("atol"), "{}", err);
@@ -1441,16 +1485,311 @@ mod test_faer_gmres {
         for (rtol, atol) in [(-1e-8, 0.0), (0.0, -1e-8), (f64::NAN, 0.0), (0.0, f64::NAN)] {
             let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut x = Mat::<f64>::zeros(2, 1);
-                let _ = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 5, rtol, atol, None, Par::Seq);
+                let _ = gmres(a.as_ref(), b.as_ref(), x.as_mut(), 5, rtol, atol, None, None, Par::Seq);
             }));
             assert!(r.is_err(), "gmres accepted rtol {}, atol {}", rtol, atol);
 
             let r = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let mut x = Mat::<f64>::zeros(2, 1);
                 let _ = restarted_gmres(
-                    a.as_ref(), b.as_ref(), x.as_mut(), 5, 5, rtol, atol, None, Par::Seq);
+                    a.as_ref(), b.as_ref(), x.as_mut(), 5, 5, rtol, atol, None, None, Par::Seq);
             }));
             assert!(r.is_err(), "restarted_gmres accepted rtol {}, atol {}", rtol, atol);
         }
+    }
+
+    #[test]
+    fn test_gmres_right_basic_and_f32() {
+        let triplets = vec![
+            Triplet::new(0, 0, 1.0_f64),
+            Triplet::new(1, 1, 2.0),
+            Triplet::new(2, 2, 3.0),
+        ];
+        let a = SparseColMat::<usize, f64>::try_new_from_triplets(3, 3, &triplets).unwrap();
+        let b = faer::mat![[2.0], [2.0], [2.0]];
+        let jacobi = JacobiPrecond::new(a.as_ref());
+
+        // exact diagonal right preconditioner converges in 1 iteration
+        let mut x = Mat::<f64>::zeros(3, 1);
+        let (err, iters) = gmres(
+            a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-12, 0.0, None, Some(&jacobi), Par::Seq).unwrap();
+        assert_eq!(iters, 1);
+        assert!(err <= 1e-12 * b.norm_l2());
+        assert_approx_eq!(x[(0, 0)], 2.0, 1e-10);
+        assert_approx_eq!(x[(1, 0)], 1.0, 1e-10);
+        assert_approx_eq!(x[(2, 0)], 2.0 / 3.0, 1e-10);
+
+        // f32 nonsymmetric 5x5 with right Jacobi preconditioning
+        let a_dense: Mat<f32> = faer::mat![
+            [0.888641, 0.477151, 0.764081, 0.244348, 0.662542],
+            [0.695741, 0.991383, 0.800932, 0.089616, 0.250400],
+            [0.149974, 0.584978, 0.937576, 0.870798, 0.990016],
+            [0.429292, 0.459984, 0.056629, 0.567589, 0.048561],
+            [0.454428, 0.253192, 0.173598, 0.321640, 0.632031],
+        ];
+        let mut t32 = vec![];
+        for i in 0..5 {
+            for j in 0..5 {
+                t32.push(Triplet::new(i, j, a_dense[(i, j)]));
+            }
+        }
+        let a32 = SparseColMat::<usize, f32>::try_new_from_triplets(5, 5, &t32).unwrap();
+        let b32: Mat<f32> = faer::mat![[0.104594], [0.437549], [0.040264], [0.298842], [0.254451]];
+        let jacobi32 = JacobiPrecond::new(a32.as_ref());
+        let mut x32 = Mat::<f32>::zeros(5, 1);
+        let (err32, iters32) = gmres(
+            a32.as_ref(), b32.as_ref(), x32.as_mut(), 10, 1e-6, 0.0, None, Some(&jacobi32), Par::Seq).unwrap();
+        assert!(err32 <= 1e-6 * b32.norm_l2());
+        assert!(iters32 <= 5);
+        assert_approx_eq!(x32[(0, 0)], 0.037919, 1e-4);
+        assert_approx_eq!(x32[(1, 0)], 0.888551, 1e-4);
+        assert_approx_eq!(x32[(2, 0)], -0.657575, 1e-4);
+        assert_approx_eq!(x32[(3, 0)], -0.181680, 1e-4);
+        assert_approx_eq!(x32[(4, 0)], 0.292447, 1e-4);
+    }
+
+    #[test]
+    fn test_gmres_right_true_residual() {
+        // Same badly row-scaled system as test_gmres_preconditioned_residual,
+        // where ||M^-1 b|| and ||b|| differ by more than two orders of
+        // magnitude. With right preconditioning (m_left = None), the reported
+        // error and both rtol and atol must be in units of ||b - A x||.
+        let n = 20;
+        let row_scale = |i: usize| 10f64.powi((i % 5) as i32);
+        let mut triplets = vec![];
+        for i in 0..n {
+            let s = row_scale(i);
+            triplets.push(Triplet::new(i, i, 2.0 * s));
+            if i > 0 { triplets.push(Triplet::new(i, i - 1, -1.2 * s)); }
+            if i + 1 < n { triplets.push(Triplet::new(i, i + 1, -0.8 * s)); }
+        }
+        let a = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &triplets).unwrap();
+        let b = Mat::<f64>::from_fn(n, 1, |i, _| row_scale(i) * (1.0 + (i % 3) as f64));
+        let b_norm = b.norm_l2();
+        let jacobi = JacobiPrecond::new(a.as_ref());
+
+        // too few iterations to converge: reported error matches ||b - A x||
+        let mut x = Mat::<f64>::zeros(n, 1);
+        let err = gmres(
+            a.as_ref(), b.as_ref(), x.as_mut(), 4, 1e-12, 0.0, None, Some(&jacobi), Par::Seq)
+            .unwrap_err();
+        let actual = true_residual_norm(&triplets, &b, &x);
+        assert!(actual > 1e-6 * b_norm);
+        assert!((err.error - actual).abs() <= 1e-6 * actual,
+            "reported {:e}, actual {:e}", err.error, actual);
+
+        // relative tolerance is checked against ||b||
+        let mut x = Mat::<f64>::zeros(n, 1);
+        let (err, _) = gmres(
+            a.as_ref(), b.as_ref(), x.as_mut(), n, 1e-10, 0.0, None, Some(&jacobi), Par::Seq).unwrap();
+        let actual = true_residual_norm(&triplets, &b, &x);
+        assert!(err <= 1e-10 * b_norm);
+        assert!(actual <= 1.01e-10 * b_norm, "true residual {:e}", actual);
+
+        // absolute tolerance is also in units of ||b - A x||
+        let atol = 1e-7;
+        let mut x = Mat::<f64>::zeros(n, 1);
+        let (err, _) = gmres(
+            a.as_ref(), b.as_ref(), x.as_mut(), n, 0.0, atol, None, Some(&jacobi), Par::Seq).unwrap();
+        let actual = true_residual_norm(&triplets, &b, &x);
+        assert!(err <= atol);
+        assert!(actual <= 1.01 * atol, "true residual {:e}", actual);
+    }
+
+    #[test]
+    fn test_gmres_right_badly_scaled_and_singular_precond() {
+        // Badly scaled preconditioner: A = diag(1, 1e6), M_R^{-1} = diag(1, 1e-9),
+        // b = [1, 1]. Right preconditioning tracks ||b - A x|| and continues to
+        // the exact solution in 2 iterations instead of stopping early.
+        let a = faer::mat![[1.0_f64, 0.0], [0.0, 1e6]];
+        let m_inv = faer::mat![[1.0_f64, 0.0], [0.0, 1e-9]];
+        let b = faer::mat![[1.0_f64], [1.0]];
+        let mut x = Mat::<f64>::zeros(2, 1);
+        let (err, iters) = gmres(
+            a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-8, 0.0, None, Some(&m_inv), Par::Seq).unwrap();
+        assert_eq!(iters, 2);
+        assert!(err <= 1e-8 * b.norm_l2());
+        let res = b.as_ref() - a.as_ref() * x.as_ref();
+        assert!(res.norm_l2() <= 1e-8 * b.norm_l2());
+        assert_approx_eq!(x[(0, 0)], 1.0, 1e-10);
+        assert_approx_eq!(x[(1, 0)], 1e-6, 1e-14);
+
+        // Singular right preconditioner: M_R^{-1} = diag(1, 0) on A = I, b = [1, 1].
+        // Right preconditioning tracks the true residual and breaks down rather
+        // than reporting false convergence.
+        let ident = faer::mat![[1.0_f64, 0.0], [0.0, 1.0]];
+        let singular_m = faer::mat![[1.0_f64, 0.0], [0.0, 0.0]];
+        let mut x = Mat::<f64>::zeros(2, 1);
+        let err = gmres(
+            ident.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-8, 0.0, None, Some(&singular_m), Par::Seq)
+            .unwrap_err();
+        assert!(err.msg.contains("broke down"), "{}", err);
+        assert!(err.error >= 0.99);
+        assert!(x[(0, 0)].is_finite() && x[(1, 0)].is_finite());
+    }
+
+    #[test]
+    fn test_gmres_right_nonzero_guess_and_non_diagonal_precond() {
+        let (a, triplets) = tridiagonal(30);
+        let b = Mat::<f64>::from_fn(30, 1, |i, _| 1.0 + (i % 5) as f64);
+        let jacobi = JacobiPrecond::new(a.as_ref());
+
+        // Nonzero initial guess (verifies x <- x0 + M_R^{-1} V y preserves x0)
+        let mut x = Mat::<f64>::from_fn(30, 1, |i, _| -0.5 + 0.1 * (i % 4) as f64);
+        let (err, iters) = gmres(
+            a.as_ref(), b.as_ref(), x.as_mut(), 30, 1e-10, 0.0, None, Some(&jacobi), Par::Seq).unwrap();
+        assert!(iters > 0);
+        assert!(err <= 1e-10 * b.norm_l2());
+        assert!(true_residual_norm(&triplets, &b, &x) <= 1.01e-10 * b.norm_l2());
+
+        // Zero rhs with nonzero initial guess
+        let b0 = Mat::<f64>::zeros(30, 1);
+        let mut x = Mat::<f64>::from_fn(30, 1, |_, _| 1.0);
+        let (err, iters) = gmres(
+            a.as_ref(), b0.as_ref(), x.as_mut(), 30, 1e-10, 1e-10, None, Some(&jacobi), Par::Seq).unwrap();
+        assert!(iters > 0);
+        assert!(err <= 1e-10);
+        assert!(x.norm_l2() < 1e-8);
+
+        // Dense non-diagonal approximate inverse as right preconditioner.
+        let a_dense = faer::mat![
+            [4.0_f64, 1.0, 0.0],
+            [1.0, 3.0, 1.0],
+            [0.0, 1.0, 2.0],
+        ];
+        let m_inv = faer::mat![
+            [0.27_f64, -0.10, 0.05],
+            [-0.10, 0.44, -0.22],
+            [0.05, -0.22, 0.61],
+        ];
+        let b_dense = faer::mat![[1.0_f64], [2.0], [3.0]];
+        let mut x = Mat::<f64>::zeros(3, 1);
+        let (err, iters) = gmres(
+            a_dense.as_ref(), b_dense.as_ref(), x.as_mut(), 10, 1e-12, 0.0, None, Some(&m_inv), Par::Seq).unwrap();
+        assert!(iters <= 3);
+        assert!(err <= 1e-12 * b_dense.norm_l2());
+        let res = b_dense.as_ref() - a_dense.as_ref() * x.as_ref();
+        assert!(res.norm_l2() <= 1e-11 * b_dense.norm_l2());
+    }
+
+    #[test]
+    fn test_gmres_split_preconditioning() {
+        // Exact LU split preconditioning: A = L * U, M_L^{-1} = L^{-1},
+        // M_R^{-1} = U^{-1} => M_L^{-1} A M_R^{-1} = I, so GMRES must converge
+        // in 1 iteration from both zero and nonzero initial guesses.
+        let l = faer::mat![
+            [1.0_f64, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [-1.0, 3.0, 1.0],
+        ];
+        let u = faer::mat![
+            [2.0_f64, -1.0, 4.0],
+            [0.0, 5.0, -2.0],
+            [0.0, 0.0, 3.0],
+        ];
+        let a = l.as_ref() * u.as_ref();
+        let l_inv = faer::mat![
+            [1.0_f64, 0.0, 0.0],
+            [-2.0, 1.0, 0.0],
+            [7.0, -3.0, 1.0],
+        ];
+        let u_inv = faer::mat![
+            [0.5_f64, 0.1, -0.6],
+            [0.0, 0.2, 2.0 / 15.0],
+            [0.0, 0.0, 1.0 / 3.0],
+        ];
+        let x_true = faer::mat![[1.5_f64], [-2.0], [0.75]];
+        let b = a.as_ref() * x_true.as_ref();
+
+        for x0 in [Mat::<f64>::zeros(3, 1), faer::mat![[5.0], [1.0], [-3.0]]] {
+            let mut x = x0;
+            let (err, iters) = gmres(
+                a.as_ref(), b.as_ref(), x.as_mut(), 10, 1e-12, 0.0,
+                Some(&l_inv), Some(&u_inv), Par::Seq).unwrap();
+            assert_eq!(iters, 1);
+            assert!(err <= 1e-12 * (l_inv.as_ref() * b.as_ref()).norm_l2());
+            assert!((x.as_ref() - x_true.as_ref()).norm_l2() < 1e-11);
+        }
+
+        // Row-and-column-scaled tridiagonal system A = D_L * T * D_R:
+        // split preconditioning with (D_L^{-1}, D_R^{-1}) removes both scalings,
+        // tracks ||D_L^{-1}(b - A x)||, and beats left-only, right-only, and
+        // unpreconditioned restarted GMRES.
+        let n = 30;
+        let d_l: Vec<f64> = (0..n).map(|i| 10f64.powi((i % 4) as i32)).collect();
+        let d_r: Vec<f64> = (0..n).map(|j| 10f64.powi(((j + 2) % 4) as i32)).collect();
+        let mut triplets = vec![];
+        for i in 0..n {
+            triplets.push(Triplet::new(i, i, 2.0 * d_l[i] * d_r[i]));
+            if i > 0 { triplets.push(Triplet::new(i, i - 1, -0.8 * d_l[i] * d_r[i - 1])); }
+            if i + 1 < n { triplets.push(Triplet::new(i, i + 1, -0.5 * d_l[i] * d_r[i + 1])); }
+        }
+        let a_s = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &triplets).unwrap();
+        let b_s = Mat::<f64>::from_fn(n, 1, |i, _| d_l[i] * (1.0 + (i % 5) as f64));
+        let ml_diag = Col::from_fn(n, |i| 1.0 / d_l[i]).into_diagonal();
+        let mr_diag = Col::from_fn(n, |j| 1.0 / d_r[j]).into_diagonal();
+
+        // Check that reported error on early stop matches ||M_L^{-1}(b - A x)||
+        let mut x_early = Mat::<f64>::zeros(n, 1);
+        let err_early = gmres(
+            a_s.as_ref(), b_s.as_ref(), x_early.as_mut(), 3, 1e-12, 0.0,
+            Some(&ml_diag), Some(&mr_diag), Par::Seq).unwrap_err();
+        let mut res_early = b_s.clone();
+        for t in &triplets {
+            res_early[(t.row, 0)] -= t.val * x_early[(t.col, 0)];
+        }
+        let ml_res_early = Mat::from_fn(n, 1, |i, _| res_early[(i, 0)] / d_l[i]).norm_l2();
+        assert!((err_early.error - ml_res_early).abs() <= 1e-6 * ml_res_early,
+            "reported {:e}, actual {:e}", err_early.error, ml_res_early);
+
+        // Restarted GMRES with split preconditioning converges quickly and accurately
+        let mut x_split = Mat::<f64>::zeros(n, 1);
+        let (err_split, iters_split) = restarted_gmres(
+            a_s.as_ref(), b_s.as_ref(), x_split.as_mut(), 10, 50, 1e-10, 0.0,
+            Some(&ml_diag), Some(&mr_diag), Par::Seq).unwrap();
+        let ml_b_norm = Mat::from_fn(n, 1, |i, _| b_s[(i, 0)] / d_l[i]).norm_l2();
+        assert!(err_split <= 1e-10 * ml_b_norm);
+        assert!(iters_split <= n, "split precond took {} iters", iters_split);
+
+        // Left-only or right-only leaves half the scaling and takes more iterations
+        let mut x_left = Mat::<f64>::zeros(n, 1);
+        let (_, iters_left) = restarted_gmres(
+            a_s.as_ref(), b_s.as_ref(), x_left.as_mut(), 10, 50, 1e-10, 0.0,
+            Some(&ml_diag), None, Par::Seq).unwrap();
+        let mut x_right = Mat::<f64>::zeros(n, 1);
+        let (_, iters_right) = restarted_gmres(
+            a_s.as_ref(), b_s.as_ref(), x_right.as_mut(), 10, 50, 1e-10, 0.0,
+            None, Some(&mr_diag), Par::Seq).unwrap();
+        assert!(iters_split < iters_left && iters_split < iters_right,
+            "split {} vs left {} vs right {}", iters_split, iters_left, iters_right);
+        assert!((x_split.as_ref() - x_right.as_ref()).norm_l2() < 1e-7);
+    }
+
+    #[test]
+    fn test_restarted_gmres_right() {
+        // Column-scaled tridiagonal system: right Jacobi removes the scaling
+        // and dramatically cuts restarted GMRES iterations while tracking ||b - A x||.
+        let n = 30;
+        let col_scale = |j: usize| 10f64.powi((j % 4) as i32);
+        let mut triplets = vec![];
+        for i in 0..n {
+            triplets.push(Triplet::new(i, i, 2.0 * col_scale(i)));
+            if i > 0 { triplets.push(Triplet::new(i, i - 1, -0.8 * col_scale(i - 1))); }
+            if i + 1 < n { triplets.push(Triplet::new(i, i + 1, -0.5 * col_scale(i + 1))); }
+        }
+        let a = SparseColMat::<usize, f64>::try_new_from_triplets(n, n, &triplets).unwrap();
+        let b = Mat::<f64>::from_fn(n, 1, |i, _| 1.0 + (i % 5) as f64);
+        let jacobi = JacobiPrecond::new(a.as_ref());
+
+        let mut x_unpre = Mat::<f64>::zeros(n, 1);
+        let (_, iters_unpre) = restarted_gmres(
+            a.as_ref(), b.as_ref(), x_unpre.as_mut(), 10, 50, 1e-10, 0.0, None, None, Par::Seq).unwrap();
+
+        let mut x_pre = Mat::<f64>::zeros(n, 1);
+        let (err_pre, iters_pre) = restarted_gmres(
+            a.as_ref(), b.as_ref(), x_pre.as_mut(), 10, 50, 1e-10, 0.0, None, Some(&jacobi), Par::Seq).unwrap();
+        assert!(iters_pre < iters_unpre, "pre {} vs unpre {}", iters_pre, iters_unpre);
+        assert!(err_pre <= 1e-10 * b.norm_l2());
+        assert!(true_residual_norm(&triplets, &b, &x_pre) <= 1.01e-10 * b.norm_l2());
     }
 }
