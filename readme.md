@@ -6,7 +6,7 @@ About
 
 GMRES in rust using [faer](https://github.com/sarah-ek/faer-rs).
 
-Solves linear systems of the form: $`Ax=b`$, where $`A`$ is sparse, and $`A`$ implements the faer [LinOp](https://docs.rs/faer/latest/faer/matrix_free/trait.LinOp.html) trait for matrix-free computation.
+Solves real (`f32`, `f64`) and complex (`c32`, `c64`) linear systems of the form: $`Ax=b`$, where $`A`$ implements the faer [LinOp](https://docs.rs/faer/latest/faer/matrix_free/trait.LinOp.html) trait for matrix-free computation.
 
 Use
 ===

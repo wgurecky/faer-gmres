@@ -1,7 +1,6 @@
 use faer_gmres::{gmres, restarted_gmres, JacobiPrecond};
 use faer::prelude::*;
 use faer::sparse::*;
-use faer::reborrow::*;
 use std::fs::read_to_string;
 use std::time::Instant;
 
